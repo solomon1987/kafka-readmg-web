@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>Kafka 控制台</title>
+  <!--
+  <script src="https://cdn.staticfile.org/vue/3.4.21/vue.global.prod.min.js"></script>
+  <script src="https://cdn.staticfile.org/axios/1.6.8/axios.min.js"></script>
+  -->
+  <script src="/static/vue.global.min.js"></script>
+  <script src="/static/axios.min.js"></script>
+  <script>
+    axios.defaults.baseURL = window.API_BASE || `${location.protocol}//${location.host}`;
+    axios.defaults.withCredentials = true;
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: sans-serif;
+      background: #f4f6f8;
+    }
+
+    /* 整体布局：左侧菜单 + 右侧内容 */
+    #app {
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* 左侧侧边栏 */
+    .sidebar {
+      width: 200px;
+      background-color: #2f3542;
+      color: #fff;
+      padding: 1em;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+    }
+
+    .sidebar h2 {
+      font-size: 1.2em;
+      margin-bottom: 1em;
+      color: #70a1ff;
+      text-align: center;
+    }
+
+    .sidebar ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .sidebar li {
+      margin: 0.5em 0;
+    }
+
+    .sidebar a {
+      color: #dfe4ea;
+      text-decoration: none;
+      display: block;
+      padding: 8px 10px;
+      border-radius: 5px;
+      transition: background 0.2s;
+    }
+
+    .sidebar a.active, .sidebar a:hover {
+      background: #57606f;
+      color: #fff;
+    }
+
+    /* 右侧内容区 */
+    .content {
+      flex: 1;
+      background: #fff;
+      padding: 20px;
+      overflow-y: auto;
+    }
+
+    h1, h2 {
+      margin-top: 0;
+    }
+
+    table {
+      border-collapse: collapse;
+      width: 100%;
+    }
+
+    th, td {
+      border: 1px solid #ccc;
+      padding: 6px;
+      font-family: monospace;
+    }
+
+    th {
+      background: #f1f2f6;
+    }
+
+    input, select, button {
+      margin: 3px;
+      padding: 4px 6px;
+    }
+
+    .monitor-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .monitor-toolbar label {
+      font-weight: bold;
+    }
+
+    .monitor-toolbar select,
+    .monitor-toolbar button {
+      padding: 4px 6px;
+    }
+
+    .empty {
+      margin-top: 10px;
+      color: #666;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <!-- 左边侧边栏 -->
+    <div class="sidebar">
+      <h2>Kafka 控制台</h2>
+      <ul>
+        <li><a href="#/query" :class="{active: page==='query'}">消息查询</a></li>
+        <li><a href="#/monitor" :class="{active: page==='monitor'}">消费组监控</a></li>
+      </ul>
+    </div>
+
+    <!-- 右边内容区 -->
+    <div class="content">
+      <component :is="currentView"></component>
+    </div>
+  </div>
+
+  <script>
+  const { createApp, ref, onMounted } = Vue
+
+  // ==================== 各页面组件 ====================
+
+  const PageQuery = {
+    template: `
+      <div>
+        <h2>Kafka 消息查询</h2>
+        <form @submit.prevent="querySync">
+          <div>
+            <label>集群：</label>
+            <select v-model="form.cluster">
+              <option v-for="c in clusters" :key="c" :value="c">{{ c }}</option>
+            </select>
+
+            <label>Topic：</label>
+            <input list="topicsList" v-model="form.topic" @change="fetchTopics" placeholder="输入或选择Topic" style="width:180px;">
+            <datalist id="topicsList">
+              <option v-for="t in topics" :key="t" :value="t"></option>
+            </datalist>
+
+            <input v-model.number="form.partition" type="number" placeholder="Partition (-1 全部)">
+            <input v-model="form.start_time" type="datetime-local" step="1" required>
+            <input v-model="form.end_time" type="datetime-local" step="1" required>
+            <input v-model="form.keyword" placeholder="关键字">
+            <input v-model.number="form.page" type="number" min="1" style="width:60px;">
+            <input v-model.number="form.page_size" type="number" min="1" style="width:60px;">
+            <button type="submit">查询</button>
+          </div>
+        </form>
+
+        <div v-if="results.length>0">
+          <h3>查询结果（第 {{ form.page }} 页 / 共 {{ total }} 条）</h3>
+          <table>
+            <thead><tr><th>Offset</th><th>时间</th><th>内容</th></tr></thead>
+            <tbody>
+              <tr v-for="(msg, i) in results" :key="i">
+                <td>{{ msg.offset }}</td>
+                <td>{{ formatTime(msg.time) }}</td>
+                <td><div style="white-space:pre-wrap;">{{ msg.value }}</div></td>
+              </tr>
+            </tbody>
+          </table>
+          <div>
+            <button @click="prevPage" :disabled="form.page===1">上一页</button>
+            <button @click="nextPage" :disabled="results.length < form.page_size">下一页</button>
+          </div>
+        </div>
+        <div v-else>暂无结果</div>
+      </div>
+    `,
+    setup() {
+      const clusters = ref([])
+      const topics = ref([])
+      const form = ref({
+        cluster: '',
+        topic: '',
+        partition: -1,
+        start_time: '',
+        end_time: '',
+        keyword: '',
+        page: 1,
+        page_size: 10
+      })
+      const results = ref([])
+      const total = ref(0)
+
+      onMounted(async ()=>{
+        try {
+          const res = await axios.get('/clusters')
+          clusters.value = res.data
+          if (clusters.value.length){
+             form.value.cluster = clusters.value[0]
+             fetchTopics()
+          }
+        } catch(e) {
+          console.error('加载集群失败', e)
+        }
+      })
+
+      const fetchTopics = async ()=> {
+        if (!form.value.cluster) return
+        const res = await axios.get(`/api/topics?cluster=${form.value.cluster}`)
+        topics.value = res.data
+      }
+
+      const formatTime = t => new Date(t).toLocaleString()
+
+      const querySync = async ()=>{
+        try {
+          const payload = {...form.value}
+          payload.start_time = payload.start_time.replace('T',' ')
+          payload.end_time = payload.end_time.replace('T',' ')
+          const res = await axios.post('/kafka_query', payload)
+          results.value = res.data.results || []
+          total.value = res.data.total || 0
+        } catch(e){
+          alert('查询失败：'+e)
+        }
+      }
+
+      const nextPage = ()=>{ form.value.page++; querySync() }
+      const prevPage = ()=>{ if(form.value.page>1){form.value.page--; querySync()} }
+
+      return { clusters, topics, form, results, total, querySync, nextPage, prevPage, formatTime, fetchTopics }
+    }
+  }
+
+  const PageMonitor = {
+    template: `
+      <div>
+        <h2>Kafka 消费组监控</h2>
+
+        <div class="monitor-toolbar">
+          <label>Kafka 集群：</label>
+          <select v-model="cluster" @change="fetchTopics">
+            <option v-for="c in clusters" :key="c" :value="c">{{ c }}</option>
+          </select>
+
+          <label>Topic：</label>
+          <input list="topicsList" v-model="topic" @change="fetchGroups" placeholder="输入或选择Topic" style="width:180px;">
+          <datalist id="topicsList">
+            <option v-for="t in topics" :key="t" :value="t"></option>
+          </datalist>
+
+          <label>Group：</label>
+          <input list="groupsList" v-model="group" placeholder="输入或选择Group" style="width:180px;">
+          <datalist id="groupsList">
+            <option v-for="g in groups" :key="g" :value="g"></option>
+          </datalist>
+
+          <button @click="fetchGroupDetail" :disabled="!cluster || !topic || !group">查询</button>
+        </div>
+
+        <table v-if="details.length">
+          <thead>
+            <tr>
+              <th>Group</th><th>ClientID</th><th>Host(IP)</th><th>Partition</th><th>Lag</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(d,i) in details" :key="i">
+              <td>{{ d.group }}</td>
+              <td>{{ d.client_id }}</td>
+              <td>{{ d.host }}</td>
+              <td>{{ d.partition }}</td>
+              <td>{{ d.lag }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else>暂无数据，请选择 Topic 和 Group</div>
+      </div>
+    `,
+    setup() {
+      const clusters = ref([])
+      const topics = ref([])
+      const groups = ref([])
+      const details = ref([])
+      const cluster = ref('')
+      const topic = ref('')
+      const group = ref('')
+
+      onMounted(async ()=> {
+        const res = await axios.get('/api/clusters')
+        clusters.value = res.data
+        if (clusters.value.length) {
+          cluster.value = clusters.value[0]
+          fetchTopics()
+        }
+      })
+
+      const fetchTopics = async ()=> {
+        const res = await axios.get(`/api/topics?cluster=${cluster.value}`)
+        topics.value = res.data
+        groups.value = []
+        details.value = []
+      }
+
+      const fetchGroups = async ()=> {
+        const res = await axios.get(`/api/groups?cluster=${cluster.value}&topic=${topic.value}`)
+        groups.value = res.data
+      }
+
+      const fetchGroupDetail = async ()=> {
+        const res = await axios.get(`/api/group_detail?cluster=${cluster.value}&topic=${topic.value}&group=${group.value}`)
+        details.value = res.data
+      }
+
+      return { clusters, topics, groups, details, cluster, topic, group, fetchTopics, fetchGroups, fetchGroupDetail }
+    }
+  }
+
+  // ==================== 主应用 ====================
+
+  createApp({
+    setup() {
+      const page = ref('query')
+      const routes = {
+        query: PageQuery,
+        monitor: PageMonitor
+      }
+
+      const currentView = Vue.computed(() => routes[page.value])
+
+      const onHashChange = () => {
+        const hash = window.location.hash.replace('#/','')
+        page.value = hash || 'query'
+      }
+
+      onMounted(() => {
+        window.addEventListener('hashchange', onHashChange)
+        onHashChange()
+      })
+
+      return { page, currentView }
+    }
+  }).mount('#app')
+  </script>
+</body>
+</html>

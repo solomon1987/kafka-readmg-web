@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>Kafka 消息查询</title>
+  <script src="https://cdn.staticfile.org/vue/3.4.21/vue.global.prod.min.js"></script>
+  <script src="https://cdn.staticfile.org/axios/1.6.8/axios.min.js"></script>
+  <script>
+    axios.defaults.baseURL = window.API_BASE || `${location.protocol}//${location.host}`;
+    axios.defaults.withCredentials = true;
+  </script>
+  <!-- json-viewer-js -->
+  <link rel="stylesheet" href="https://cdn.staticfile.org/jsoneditor/9.10.0/jsoneditor.min.css">
+  <script src="https://cdn.staticfile.org/jsoneditor/9.10.0/jsoneditor.min.js"></script>
+  <style>
+    body { font-family: sans-serif; }
+    pre { display: block; overflow-x: auto; padding: 0.5rem; background: #f6f8fa; border-radius: 0.25rem; white-space: pre-wrap; word-break: break-word; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 8px; font-family: monospace; }
+    th { background-color: #f2f2f2; }
+    button { margin: 5px; padding: 5px 10px; }
+    mark { background-color: #ffef96; color: #000; padding: 0 2px; border-radius: 3px; }
+    .highlight-text { white-space: pre-wrap; font-family: monospace; }
+  </style>
+</head>
+<body>
+<div id="app" class="p-4">
+  <h1>Kafka 消息查询</h1>
+  <form @submit.prevent="querySync">
+    <div>
+        <label>Kafka 集群：</label>
+        <select v-model="form.cluster">
+            <option v-for="c in clusters" :key="c" :value="c">{{ c }}</option>
+        </select>
+    </div>
+
+    <div>
+      <input v-model="form.topic" placeholder="Topic" required>
+      <input v-model.number="form.partition" type="number" placeholder="Partition (-1 全部)">
+      <input v-model="form.start_time" type="datetime-local" step="1" required>
+      <input v-model="form.end_time" type="datetime-local" step="1" required>
+      <input v-model="form.keyword" placeholder="Keyword (可选)">
+      <input v-model.number="form.page" type="number" min="1" style="width:60px;">
+      <input v-model.number="form.page_size" type="number" min="1" style="width:60px;">
+      <button type="submit">同步查询（分页显示）</button>
+      <button type="button" @click="queryAsync">异步查询（大数据下载 CSV）</button>
+    </div>
+  </form>
+
+  <div class="mt-6">
+    <h2>查询结果 (第 {{ form.page }} 页，共 {{ total }} 条)</h2>
+    <div v-if="results.length > 0">
+      <table>
+        <thead>
+        <tr><th>Offset</th><th>时间</th><th>内容</th></tr>
+        </thead>
+        <tbody>
+        <tr v-for="(msg,index) in results" :key="index">
+          <td>{{ msg.offset }}</td>
+          <td>{{ formatTime(msg.time) }}</td>
+          <td>
+            <!-- <div v-if="isJson(msg.value)" :ref="el => renderJsonViewer(el, msg.value)"></div> -->
+            <div v-else v-html="msg.value" class="highlight-text"></div>
+          </td>
+        </tr>
+        </tbody>
+      </table>
+      <div>
+        <button @click="prevPage" :disabled="form.page === 1">上一页</button>
+        <button @click="nextPage" :disabled="results.length < form.page_size">下一页</button>
+      </div>
+    </div>
+    <div v-else>暂无查询结果</div>
+  </div>
+
+  <div v-if="asyncTask.status" class="mt-4">
+    <h3>异步查询状态</h3>
+    <p>任务ID: {{ asyncTask.id }}</p>
+    <p>状态: {{ asyncTask.statusText }}</p>
+    <div v-if="asyncTask.downloadUrl">
+      <a :href="asyncTask.downloadUrl" target="_blank">点击下载 CSV</a>
+    </div>
+  </div>
+</div>
+
+<script>
+const { createApp, ref, nextTick, onMounted } = Vue
+
+createApp({
+  setup() {
+    const form = ref({
+      cluster: '',
+      topic: '',
+      partition: -1,
+      start_time: '',
+      end_time: '',
+      keyword: '',
+      page: 1,
+      page_size: 10
+    })
+    const results = ref([])
+    const total = ref(0)
+    const clusters = ref([])
+
+    const asyncTask = ref({ id:'', status:'', statusText:'', downloadUrl:'' })
+
+    const formatTime = time => {
+      if (!time) return ''
+      if (typeof time === 'string') return time.replace('T',' ').replace('Z','')
+      const d = new Date(time)
+      const pad = n => String(n).padStart(2,'0')
+      return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    }
+
+    const isJson = str => { try{ JSON.parse(str); return true }catch{return false} }
+
+
+    onMounted(async ()=>{
+        try {
+            const res = await axios.get('/clusters')
+            clusters.value = res.data
+            if(clusters.value.length > 0){
+                form.value.cluster = clusters.value[0] // 默认选第一个
+            }
+        } catch (e) {
+            console.error("获取集群失败", e)
+        }
+    })
+
+    const renderJsonViewer = (el, value) => {
+        if (!el) return
+        try {
+            const json = JSON.parse(value)
+            const viewer = new JSONViewer()
+            el.innerHTML = ''
+            el.appendChild(viewer.getContainer())
+            viewer.showJSON(json, -1, 1)
+        } catch(e) {
+            el.textContent = value
+        }
+    }
+
+    const querySync = async () => {
+      try {
+        const payload = {...form.value}
+        payload.start_time = payload.start_time.replace('T',' ')
+        payload.end_time = payload.end_time.replace('T',' ')
+        const res = await axios.post('/kafka_query', payload)
+        results.value = res.data.results || []
+        total.value = res.data.total || 0
+      } catch(err){
+        alert('同步查询失败: '+(err?.response?.data||err.message))
+      }
+    }
+
+    const nextPage = () => { form.value.page++; querySync() }
+    const prevPage = () => { if(form.value.page>1){form.value.page--; querySync()} }
+
+    const queryAsync = async () => {
+      try {
+        const payload = {...form.value}
+        payload.start_time = payload.start_time.replace('T',' ')
+        payload.end_time = payload.end_time.replace('T',' ')
+        const res = await axios.post('/async_query', payload)
+        asyncTask.value.id = res.data.task_id
+        asyncTask.value.status = 'pending'
+        asyncTask.value.statusText = '处理中...'
+        asyncTask.value.downloadUrl = ''
+        checkAsyncTaskStatus(asyncTask.value.id)
+      } catch(err){
+        alert('异步查询失败: '+(err?.response?.data||err.message))
+      }
+    }
+
+    const checkAsyncTaskStatus = async (taskID) => {
+      const interval = setInterval(async ()=>{
+        try {
+          const res = await axios.get(`/task_status/${taskID}`)
+          asyncTask.value.status = res.data.status
+          asyncTask.value.statusText = res.data.status==='done'?'已完成':
+                                     res.data.status==='error'?'失败':'处理中...'
+          if(res.data.status==='done'){
+            asyncTask.value.downloadUrl = res.data.download_url
+            clearInterval(interval)
+          }
+          if(res.data.status==='error') clearInterval(interval)
+        } catch(e){
+          console.error('获取任务状态失败', e)
+        }
+      }, 3000)
+    }
+
+    return { form, results, total, formatTime, isJson, renderJsonViewer, nextPage, prevPage, querySync, queryAsync, asyncTask, clusters }
+  }
+}).mount('#app')
+</script>
+</body>
+</html>
